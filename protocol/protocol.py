@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Dict, Optional, Callable, List, Set, Tuple
 from datetime import datetime, timezone
-import queue, threading
+import queue, threading, time
 
 from .transport import Transport
 from .message import Message, Envelope, MsgType
@@ -51,7 +51,21 @@ class Protocol:
         self._local_subs: Set[str] = set()
         self._remote_subs: Dict[str, Set[str]] = {}
 
+        # Called with each protocol event as a dict, e.g. to record traces for model checking
+        self.observer: Optional[Callable[[dict], None]] = None
+
         self.t.on_receive(self._on_frame)
+
+    def _emit(self, event: str, msg: Optional[Message] = None, **fields) -> None:
+        if self.observer is None:
+            return
+        record = {"event": event, "peer": self.self_id, "time": time.monotonic(),
+                  "thread": threading.current_thread().name}
+        if msg is not None:
+            e = msg.env
+            record.update(type=str(e.type), transid=e.transid, src=e.sourceid, dst=e.destid)
+        record.update(fields)
+        self.observer(record)
 
     def on(self, key: str, handler: Callable[[Message], Optional[dict]]) -> None:
         """Register a raw-message handler for a key (also advertises the key locally)."""
@@ -68,6 +82,7 @@ class Protocol:
     def send(self, msg: Message) -> None:
         """Send a message without waiting (direct or broadcast)."""
         dest = f"peer:{msg.env.destid}" if msg.env.destid else "broadcast:*"
+        self._emit("send", msg)
         self.t.send(dest, pack_frame(msg) if self._pack_frames else msg)
 
     def request(self, msg: Message) -> dict:
@@ -104,16 +119,21 @@ class Protocol:
             try:
                 _ = qa.get(timeout=wait_seconds)
             except queue.Empty:
+                self._emit("result", msg, status="timeout")
                 return {"status": "timeout", "transid": msg.env.transid}
+            self._emit("acked", msg)
 
             if msg.env.type == MsgType.REQ:
                 try:
                     resp_msg = qr.get(timeout=max(0.0, wait_seconds / 2.0))
+                    self._emit("result", msg, status="answered")
                     return {"status": "delivered", "transid": msg.env.transid, "resp": resp_msg.env.payload}
                 except queue.Empty:
+                    self._emit("result", msg, status="no_answer")
                     return {"status": "delivered", "transid": msg.env.transid, "resp": None}
 
             # CONFIG direct: delivered once ACKed
+            self._emit("result", msg, status="delivered")
             return {"status": "delivered", "transid": msg.env.transid}
         finally:
             with self._lock:
@@ -123,6 +143,7 @@ class Protocol:
     def _on_frame(self, source: str, frame: bytes) -> None:
         msg = unpack_frame(frame) if self._pack_frames else frame
         e = msg.env
+        self._emit("recv", msg)
 
         # Route ACK/RESP
         if e.type == MsgType.ACK:
@@ -174,6 +195,7 @@ class Protocol:
         if e.type == MsgType.REQ:
             handler = self._req_handlers.get(e.key or "")
             if handler:
+                self._emit("handler_start", msg)
                 try:
                     result = handler(msg)
                     if isinstance(result, dict) and ("ok" in result or "error" in result):
@@ -182,6 +204,7 @@ class Protocol:
                         resp_payload = {"ok": True, "data": result}
                 except Exception as ex:
                     resp_payload = {"ok": False, "error": str(ex)}
+                self._emit("handler_end", msg)
 
                 noresp = bool(msg.env.payload.get("noresp") or msg.env.payload.get("_noresp"))
                 if not noresp:
@@ -366,17 +389,22 @@ class Protocol:
             try:
                 _ = qa.get(timeout=timeout_s)
             except queue.Empty:
+                self._emit("result", msg, status="timeout")
                 return {"status": "timeout", "transid": msg.env.transid}
+            self._emit("acked", msg)
 
             # If REQ, wait briefly for RESP
             if msg.env.type == MsgType.REQ:
                 try:
                     resp = qr.get(timeout=max(0.0, timeout_s / 2.0))
+                    self._emit("result", msg, status="answered")
                     return {"status": "delivered", "transid": msg.env.transid, "resp": resp.env.payload}
                 except queue.Empty:
+                    self._emit("result", msg, status="no_answer")
                     return {"status": "delivered", "transid": msg.env.transid, "resp": None}
 
             # For direct GET/SET/CONFIG we’re done once ACKed
+            self._emit("result", msg, status="delivered")
             return {"status": "delivered", "transid": msg.env.transid}
 
         finally:
