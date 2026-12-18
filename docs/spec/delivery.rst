@@ -143,3 +143,34 @@ For each incoming frame, a peer runs these steps in order:
 9. **PUB.** Deliver to the event handler for ``key``, if any. Stop.
 
 Messages that match none of these steps are ignored.
+
+Observing the protocol
+----------------------
+
+Setting ``Protocol.observer`` to a callable hands it one dict per protocol
+event, e.g. to record traces for checking against a model. Each event has
+``event``, ``peer`` (this peer's ID), ``time`` (``time.monotonic()``) and
+``thread``; events about a message add its ``type``, ``transid``, ``src``
+and ``dst``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - ``event``
+     - When
+   * - ``send``
+     - A message is handed to the transport.
+   * - ``recv``
+     - A frame is decoded, before any processing step.
+   * - ``handler_start`` / ``handler_end``
+     - Around a ``REQ`` handler, on the receiving thread.
+   * - ``acked``
+     - A direct request's waiter got its ``ACK``.
+   * - ``result``
+     - A direct request finished; ``status`` is ``answered``, ``no_answer``
+       (``ACK`` but no ``RESP`` in the window), ``delivered`` (``CONFIG``) or
+       ``timeout``.
+
+The observer runs inline on the thread that produced the event, so it must be
+quick and thread-safe. It is ``None`` by default.
